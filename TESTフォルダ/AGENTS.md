@@ -17,146 +17,60 @@
 
 tl;dv の無料プランを使用。有料機能（ダウンロード、エクスポート、プレミアム文字起こし、AIノート等）には触れない。
 
+#### 重要：遅延描画への対処
+
+tl;dv のトランスクリプトは **遅延描画**（画面に表示された部分だけ中身が読み込まれる）。ページを開いただけでは最初の数件しかテキストが存在しない。**必ずトランスクリプト欄を最上部から最下部までスクロールしてから**テキストを読み取ること。スクロールせずに読み取ると1件しか取れない。
+
 #### 手順
 
-1. **Playwright の準備**：`npx playwright` が使えるか確認。なければ `npm install playwright` を実行。
-2. **抽出スクリプトの作成**：以下の内容で `tldv_extract.js` を作業ディレクトリに書き出す。
+1. **ページを開く**：内蔵ブラウザで `<会議URL>?transcript=true&video=true` を開く。
+2. **ログイン確認**：ログイン画面が表示された場合は、自分ではログインしない。ユーザーにブラウザ上で tl;dv にログインするよう依頼し、完了を待つ。
+3. **トランスクリプト欄を確認**：ページ右側にトランスクリプト（文字起こし）が表示されていることを確認する。表示されていなければ「トランスクリプト」タブを探してクリックする。
+4. **スクロールで全件読み込み**：トランスクリプト欄を**最上部から最下部まで少しずつスクロール**する。これにより遅延描画が解除され、全発言のテキストが DOM に読み込まれる。一気に最下部へジャンプせず、少しずつ（1画面分ずつ）スクロールすること。
+5. **全文抽出**：スクロールが完了したら、以下のJavaScriptをページ上で実行して全文を取得する。
 
 ```js
-const { chromium } = require('playwright');
-
-(async () => {
-  const url = process.argv[2];
-  if (!url) { console.error('Usage: node tldv_extract.js <tldv-meeting-url>'); process.exit(1); }
-
-  // ユーザーのブラウザプロファイルを使ってログイン済みセッションを利用
-  // Chrome のデフォルトプロファイルパスを探す
-  const os = require('os');
-  const path = require('path');
-  const platform = os.platform();
-  let userDataDir;
-  if (platform === 'darwin') {
-    userDataDir = path.join(os.homedir(), 'Library/Application Support/Google/Chrome');
-  } else if (platform === 'win32') {
-    userDataDir = path.join(os.homedir(), 'AppData/Local/Google/Chrome/User Data');
-  } else {
-    userDataDir = path.join(os.homedir(), '.config/google-chrome');
+const firstP = document.querySelector('p[data-index="0"]');
+if (!firstP) throw new Error('トランスクリプトが見つかりません');
+const list = firstP.parentElement;
+const ps = [...list.querySelectorAll(':scope > p[data-index]')];
+const out = {};
+for (const p of ps) {
+  if (p.childElementCount) {
+    const sp = p.querySelector('[data-speaker="true"]');
+    const name = sp ? sp.innerText.replace(/^\d\d:\d\d\s*/, '').trim() : '';
+    const c = p.cloneNode(true);
+    const s2 = c.querySelector('[data-speaker="true"]');
+    if (s2) s2.remove();
+    out[p.dataset.index] = { t: +p.dataset.time, name, text: c.innerText.trim() };
   }
-
-  let context;
-  try {
-    context = await chromium.launchPersistentContext(userDataDir, {
-      headless: false,
-      channel: 'chrome',
-      args: ['--disable-blink-features=AutomationControlled'],
-    });
-  } catch (e) {
-    // Chrome が既に起動中の場合、一時プロファイルで起動
-    console.error('Chrome プロファイルが使用中です。ブラウザが開くので tl;dv にログインしてください。');
-    context = await chromium.launchPersistentContext('', {
-      headless: false,
-      channel: 'chrome',
-    });
-  }
-
-  const page = context.pages()[0] || await context.newPage();
-  const transcriptUrl = url.includes('?') ? `${url}&transcript=true&video=true` : `${url}?transcript=true&video=true`;
-  await page.goto(transcriptUrl, { waitUntil: 'networkidle', timeout: 60000 });
-
-  // ログインが必要な場合、ユーザーに待つ
-  if (page.url().includes('/app/login') || page.url().includes('/login')) {
-    console.error('tl;dv へのログインが必要です。ブラウザでログインしてください...');
-    await page.waitForURL('**/meetings/**', { timeout: 300000 }); // 5分待つ
-    await page.goto(transcriptUrl, { waitUntil: 'networkidle', timeout: 60000 });
-  }
-
-  await page.waitForTimeout(5000);
-
-  // 会議タイトルと情報を取得
-  const title = await page.title();
-
-  // トランスクリプトを抽出
-  const result = await page.evaluate(async () => {
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-    const firstP = document.querySelector('p[data-index="0"]');
-    if (!firstP) return { error: 'トランスクリプトが見つかりません。ページを確認してください。' };
-
-    const list = firstP.parentElement;
-    const ps = [...list.querySelectorAll(':scope > p[data-index]')];
-    const out = {};
-
-    function grab() {
-      for (const p of ps) {
-        if (p.childElementCount) {
-          const sp = p.querySelector('[data-speaker="true"]');
-          const name = sp ? sp.innerText.replace(/^\d\d:\d\d\s*/, '').trim() : '';
-          const c = p.cloneNode(true);
-          const s2 = c.querySelector('[data-speaker="true"]');
-          if (s2) s2.remove();
-          out[p.dataset.index] = { t: +p.dataset.time, name, text: c.innerText.trim() };
-        }
-      }
-    }
-
-    for (const p of ps) {
-      p.scrollIntoView({ block: 'center' });
-      await sleep(300);
-      grab();
-    }
-
-    // 不足があれば再試行
-    if (Object.keys(out).length < ps.length) {
-      for (const p of ps) {
-        p.scrollIntoView({ block: 'center' });
-        await sleep(500);
-        grab();
-      }
-    }
-
-    const f = ms => {
-      const s = Math.floor(ms / 1000);
-      return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
-    };
-
-    const text = Object.keys(out).sort((a, b) => a - b)
-      .map(k => `[${f(out[k].t)}] ${out[k].name}\n${out[k].text}`).join('\n\n');
-
-    return { total: ps.length, captured: Object.keys(out).length, text };
-  });
-
-  if (result.error) {
-    console.error(result.error);
-    await context.close();
-    process.exit(1);
-  }
-
-  // 結果を出力
-  const output = [
-    `タイトル: ${title}`,
-    `出典: ${url}`,
-    `取得件数: ${result.captured}/${result.total}`,
-    `注記: tl;dv無料プランの標準文字起こしをそのまま転記（誤変換未修正）`,
-    '',
-    '---',
-    '',
-    result.text
-  ].join('\n');
-
-  console.log(output);
-  await context.close();
-})();
+}
+const f = ms => {
+  const s = Math.floor(ms / 1000);
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+};
+const result = Object.keys(out).sort((a, b) => a - b)
+  .map(k => '[' + f(out[k].t) + '] ' + out[k].name + '\n' + out[k].text).join('\n\n');
+// 取得件数の確認
+console.log('total:', ps.length, 'captured:', Object.keys(out).length);
+result;
 ```
 
-3. **実行**：`node tldv_extract.js "<会議URL>"` を実行し、出力をファイルに保存する。
-   - `node tldv_extract.js "https://tldv.io/app/meetings/xxxxx" > "<会議タイトル>_トランスクリプト.txt"`
-4. **ログインが必要な場合**：ブラウザが自動で開くので、ユーザーに tl;dv へのログインを依頼する。ログイン後、自動的に取得が進む。
-5. 取得完了後、文字起こしファイルのパスを伝え、続けて下記「議事録作成」に進む。
+6. **取得件数の確認**：`total` と `captured` が一致していることを確認する。一致しない場合は、スクロールが不十分。再度トランスクリプト欄をゆっくり最上部から最下部までスクロールし、JSを再実行する。
+7. **ファイル作成**：会議タイトル（ページ上部の見出し）と録画時間を取得し、以下の形式でテキストファイルを作成する。
+   - ファイル名：`<会議タイトル>_トランスクリプト.txt`
+   - 先頭に：タイトル、録画時間、出典URL、「tl;dv無料プランの標準文字起こしをそのまま転記（誤変換未修正）」の注記
+   - その後に抽出テキストを**一字一句そのまま**貼る。勝手に修正・要約しない。
+8. 文字起こしファイルのパスを伝え、続けて下記「議事録作成」に進む。
+
+#### DOM構造が変わった場合
+
+`p[data-index]` が見つからない場合は、tl;dv の DOM 構造が変更された可能性がある。冒頭の発言テキスト（例：「お疲れ様です」）を含む要素を探し、その親要素をたどってトランスクリプトのコンテナと各発言要素を特定する。同じ考え方（スクロール → 全件読み込み → テキスト抽出）で回収する。
 
 #### 注意
-- スクリプトの実行にはデスクトップ環境（GUI）が必要。ヘッドレスでは tl;dv のログインができない。
-- Playwright がインストールされていない場合は `npm install playwright` を先に実行する。
 - 有料機能（トライアル開始、プレミアム切り替え等）のボタンはクリックしない。
-- トランスクリプトが表示されない（無料プランの閲覧期限切れ等）場合は、その旨を伝えて止まる。
+- トランスクリプトがロックされている（無料プランの閲覧期限切れ等）場合は、その旨を伝えて止まる。
+- 文字起こしの内容は一字一句そのまま保存する。勝手に修正・要約しない。
 
 ### パターンB：音声・動画ファイルからの文字起こし（Whisper）
 
